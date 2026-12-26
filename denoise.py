@@ -428,6 +428,142 @@ def _denoise_pil(src, model, device, downscale, l0_strength, stop):
     return result
 
 
+def _shared_tuning_inputs():
+    """The model / strength selectors shared by the plain and masked nodes."""
+    models = _available_models()
+    default_model = DEFAULT_MODEL_NAME if DEFAULT_MODEL_NAME in models else models[0]
+    return {
+        "model_name": (models, {
+            "default": default_model,
+            "tooltip": (
+                f"来自 ComfyUI models/upscale_models 的超分模型；推荐 "
+                f"{DEFAULT_MODEL_NAME}。该文件需已放在该目录。"
+            ),
+        }),
+        "downscale": ("FLOAT", {
+            "default": DEFAULT_DOWNSCALE,
+            "min": 0.1,
+            "max": 1.0,
+            "step": 0.01,
+            "tooltip": "超分前先把图像缩到的比例。推荐 0.6（60%）；更小去纹理更强、细节损失也更多。",
+        }),
+        "l0_strength": ("FLOAT", {
+            "default": DEFAULT_L0_LAMBDA,
+            "min": 0.0,
+            "max": 0.1,
+            "step": 0.0001,
+            "tooltip": (
+                "L0 梯度最小化强度 λ。推荐 0.001；常用范围 0.0005–0.002。"
+                "越大越平（0.01 会抹掉腮红/淡渐变），等于 0 时跳过 L0。"
+            ),
+        }),
+    }
+
+
+def _prepare_image(image):
+    """Convert a ComfyUI IMAGE to a CPU float32 [B,H,W,C] tensor."""
+    if not torch.is_tensor(image):
+        image = torch.as_tensor(image)
+    if image.ndim == 3:
+        image = image.unsqueeze(0)
+    if image.ndim != 4:
+        raise ValueError(f"image 应为 [B,H,W,C] 张量，实际为 {tuple(image.shape)}。")
+    channels = image.shape[-1]
+    if channels not in (1, 3, 4):
+        raise ValueError(f"image 的通道数应为 1、3 或 4，实际为 {channels}。")
+    image = image.detach().to("cpu")
+    if image.dtype != torch.float32:
+        if image.dtype.is_floating_point:
+            image = image.to(torch.float32)
+        else:  # tolerate uint8 IMAGE producers: 0..255 -> 0..1
+            image = image.to(torch.float32) / 255.0
+    return image
+
+
+def _validate_strengths(downscale, l0_strength):
+    try:
+        downscale = float(downscale)
+        l0_strength = float(l0_strength)
+    except (TypeError, ValueError) as err:
+        raise ValueError("downscale 和 l0_strength 必须是数字。") from err
+    if not math.isfinite(downscale) or not 0.0 < downscale <= 1.0:
+        raise ValueError(f"downscale 必须在 (0, 1] 范围内，实际为 {downscale}。")
+    if not math.isfinite(l0_strength) or l0_strength < 0.0:
+        raise ValueError(f"l0_strength 必须是有限的非负数，实际为 {l0_strength}。")
+    return downscale, l0_strength
+
+
+def _prepare_mask(mask, batch, height, width):
+    """Normalise a ComfyUI MASK to CPU float32 [B,H,W] in [0, 1].
+
+    Accepts [H,W], [B,H,W], [B,H,W,1] and [B,1,H,W].  A mask of a different
+    resolution is resized bilinearly to the image size; a batch-1 mask is
+    broadcast to the image batch.
+    """
+    if not torch.is_tensor(mask):
+        mask = torch.as_tensor(mask)
+    if mask.ndim == 2:
+        mask = mask.unsqueeze(0)
+    elif mask.ndim == 4:
+        if mask.shape[1] == 1 and mask.shape[-1] != 1:
+            mask = mask[:, 0]
+        elif mask.shape[-1] == 1:
+            mask = mask[..., 0]
+        else:
+            raise ValueError(
+                f"mask 应为 [H,W]、[B,H,W] 或单通道的 4 维张量，实际为 {tuple(mask.shape)}。"
+            )
+    elif mask.ndim != 3:
+        raise ValueError(
+            f"mask 应为 [H,W]、[B,H,W] 或单通道的 4 维张量，实际为 {tuple(mask.shape)}。"
+        )
+    mask = mask.detach().to("cpu", torch.float32)
+    if mask.shape[1:] != (height, width):
+        mask = torch.nn.functional.interpolate(
+            mask.unsqueeze(1), size=(height, width), mode="bilinear", align_corners=False
+        ).squeeze(1)
+    mask = mask.clamp(0.0, 1.0)
+    if mask.shape[0] == 1:
+        mask = mask.expand(batch, -1, -1)
+    elif mask.shape[0] != batch:
+        raise ValueError(
+            f"mask 的批大小应为 1 或与 image 相同（{batch}），实际为 {mask.shape[0]}。"
+        )
+    return mask
+
+
+def _denoise_batch(image, model_name, downscale, l0_strength):
+    """Run the upstream default pipeline on a prepared [B,H,W,C] CPU tensor."""
+    device = model_management.get_torch_device()
+    descriptor = _get_model(model_name, device)
+    _ensure_model_loaded(descriptor, device)
+    model = descriptor.model
+    stop = _interrupted
+
+    channels = image.shape[-1]
+    results = []
+    for index in range(image.shape[0]):
+        frame = image[index]
+        alpha = frame[..., 3:4] if channels == 4 else None
+        rgb = frame[..., :3]
+        grayscale = channels == 1
+        if grayscale:
+            rgb = rgb.expand(-1, -1, 3)
+        src = Image.fromarray(_to_uint8(rgb))
+        try:
+            out = _denoise_pil(src, model, device, downscale, l0_strength, stop)
+        except _Cancelled:
+            _raise_if_interrupted()
+            raise
+        out_rgb = torch.from_numpy(np.asarray(out, np.float32) / 255.0)
+        if grayscale:
+            out_rgb = out_rgb[..., :1]
+        if alpha is not None:
+            out_rgb = torch.cat((out_rgb, alpha), dim=-1)
+        results.append(out_rgb)
+    return torch.stack(results, dim=0)
+
+
 class GPTAnimeDenoise:
     """Remove GPT image-model fish-scale noise (upstream's default recipe)."""
 
@@ -446,104 +582,89 @@ class GPTAnimeDenoise:
 
     @classmethod
     def INPUT_TYPES(cls):
-        models = _available_models()
-        default_model = DEFAULT_MODEL_NAME if DEFAULT_MODEL_NAME in models else models[0]
         return {
             "required": {
                 "image": ("IMAGE", {
                     "tooltip": "要处理的一张或多张图像；批处理逐张去噪，RGBA 的 alpha 保持不变。",
                 }),
-                "model_name": (models, {
-                    "default": default_model,
-                    "tooltip": (
-                        f"来自 ComfyUI models/upscale_models 的超分模型；推荐 "
-                        f"{DEFAULT_MODEL_NAME}。该文件需已放在该目录。"
-                    ),
-                }),
-                "downscale": ("FLOAT", {
-                    "default": DEFAULT_DOWNSCALE,
-                    "min": 0.1,
-                    "max": 1.0,
-                    "step": 0.01,
-                    "tooltip": "超分前先把图像缩到的比例。推荐 0.6（60%）；更小去纹理更强、细节损失也更多。",
-                }),
-                "l0_strength": ("FLOAT", {
-                    "default": DEFAULT_L0_LAMBDA,
-                    "min": 0.0,
-                    "max": 0.1,
-                    "step": 0.0001,
-                    "tooltip": (
-                        "L0 梯度最小化强度 λ。推荐 0.001；常用范围 0.0005–0.002。"
-                        "越大越平（0.01 会抹掉腮红/淡渐变），等于 0 时跳过 L0。"
-                    ),
-                }),
+                **_shared_tuning_inputs(),
             }
         }
 
     def denoise(self, image, model_name=DEFAULT_MODEL_NAME, downscale=DEFAULT_DOWNSCALE,
                 l0_strength=DEFAULT_L0_LAMBDA):
-        if not torch.is_tensor(image):
-            image = torch.as_tensor(image)
-        if image.ndim == 3:
-            image = image.unsqueeze(0)
-        if image.ndim != 4:
-            raise ValueError(f"image 应为 [B,H,W,C] 张量，实际为 {tuple(image.shape)}。")
-        channels = image.shape[-1]
-        if channels not in (1, 3, 4):
-            raise ValueError(f"image 的通道数应为 1、3 或 4，实际为 {channels}。")
+        image = _prepare_image(image)
+        downscale, l0_strength = _validate_strengths(downscale, l0_strength)
+        if image.shape[0] == 0:
+            return (image,)
+        return (_denoise_batch(image, model_name, downscale, l0_strength),)
 
-        try:
-            downscale = float(downscale)
-            l0_strength = float(l0_strength)
-        except (TypeError, ValueError) as err:
-            raise ValueError("downscale 和 l0_strength 必须是数字。") from err
-        if not math.isfinite(downscale) or not 0.0 < downscale <= 1.0:
-            raise ValueError(f"downscale 必须在 (0, 1] 范围内，实际为 {downscale}。")
-        if not math.isfinite(l0_strength) or l0_strength < 0.0:
-            raise ValueError(f"l0_strength 必须是有限的非负数，实际为 {l0_strength}。")
 
-        image = image.detach().to("cpu")
-        if image.dtype != torch.float32:
-            if image.dtype.is_floating_point:
-                image = image.to(torch.float32)
-            else:  # tolerate uint8 IMAGE producers: 0..255 -> 0..1
-                image = image.to(torch.float32) / 255.0
+class GPTAnimeDenoiseMasked:
+    """Masked variant: only the area selected by MASK is denoised."""
+
+    CATEGORY = "image/denoise"
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("image",)
+    FUNCTION = "denoise"
+    SEARCH_ALIASES = ["gpt", "anime", "denoise", "mask", "masked", "advanced",
+                      "inpaint", "去噪", "掩码", "高级", "局部去噪"]
+    DESCRIPTION = (
+        "Masked version of GPT Anime Denoise. Runs the same Real-ESRGAN 60% + "
+        "L0 0.001 recipe, then blends it with the original using the mask: "
+        "1 = denoise, 0 = keep the original, intermediate values = blend weight. "
+        "Pixels outside the mask and the RGBA alpha channel are preserved. "
+        "The full image is processed and then blended, so there is no crop seam "
+        "at the mask edge; use a soft mask for a gradual transition."
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE", {
+                    "tooltip": "要处理的一张或多张图像；批处理逐张处理，RGBA 的 alpha 保持不变。",
+                }),
+                "mask": ("MASK", {
+                    "tooltip": (
+                        "白色/1 的区域执行去噪，黑色/0 保持原图，中间值作为混合权重。"
+                        "批大小可为 1 或与 image 相同；尺寸不同时双线性缩放。"
+                        "整图计算后按 mask 混合，避免裁剪区域带来的边界接缝；"
+                        "硬边 mask 的结果是硬过渡，需要柔边可先用 FeatherMask 处理 mask。"
+                    ),
+                }),
+                **_shared_tuning_inputs(),
+            }
+        }
+
+    def denoise(self, image, mask, model_name=DEFAULT_MODEL_NAME, downscale=DEFAULT_DOWNSCALE,
+                l0_strength=DEFAULT_L0_LAMBDA):
+        image = _prepare_image(image)
+        downscale, l0_strength = _validate_strengths(downscale, l0_strength)
         if image.shape[0] == 0:
             return (image,)
 
-        device = model_management.get_torch_device()
-        descriptor = _get_model(model_name, device)
-        _ensure_model_loaded(descriptor, device)
-        model = descriptor.model
-        stop = _interrupted
+        mask = _prepare_mask(mask, image.shape[0], image.shape[1], image.shape[2])
+        channels = image.shape[-1]
+        color_channels = 1 if channels == 1 else 3
+        if not bool(mask.any()):
+            return (image,)
 
-        results = []
-        for index in range(image.shape[0]):
-            frame = image[index]
-            alpha = frame[..., 3:4] if channels == 4 else None
-            rgb = frame[..., :3]
-            grayscale = channels == 1
-            if grayscale:
-                rgb = rgb.expand(-1, -1, 3)
-            src = Image.fromarray(_to_uint8(rgb))
-            try:
-                out = _denoise_pil(src, model, device, downscale, l0_strength, stop)
-            except _Cancelled:
-                _raise_if_interrupted()
-                raise
-            out_rgb = torch.from_numpy(np.asarray(out, np.float32) / 255.0)
-            if grayscale:
-                out_rgb = out_rgb[..., :1]
-            if alpha is not None:
-                out_rgb = torch.cat((out_rgb, alpha), dim=-1)
-            results.append(out_rgb)
-        return (torch.stack(results, dim=0),)
+        denoised = _denoise_batch(image, model_name, downscale, l0_strength)
+        weight = mask.unsqueeze(-1)
+        blended = (image[..., :color_channels] * (1.0 - weight)
+                   + denoised[..., :color_channels] * weight)
+        if channels == 4:
+            blended = torch.cat((blended, image[..., 3:4]), dim=-1)
+        return (blended,)
 
 
 NODE_CLASS_MAPPINGS = {
     "GPTAnimeDenoise": GPTAnimeDenoise,
+    "GPTAnimeDenoiseMasked": GPTAnimeDenoiseMasked,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "GPTAnimeDenoise": "GPT Anime Denoise",
+    "GPTAnimeDenoiseMasked": "GPT Anime Denoise Advanced (Mask)",
 }

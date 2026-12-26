@@ -1,0 +1,3 @@
+# ComfyUI already ships torch, numpy, Pillow and psutil.  Only the upscaler
+# loader is declared here so older/minimal ComfyUI installs can check it.
+spandrel
